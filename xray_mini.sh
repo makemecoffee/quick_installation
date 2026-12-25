@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # 脚本版本独立于 Xray 核心版本；每次发布脚本修改时递增此版本号。
-readonly SCRIPT_VERSION="1.3.2"
+readonly SCRIPT_VERSION="1.3.3"
 
 # --- 颜色定义 ---
 readonly red='\e[91m' green='\e[92m' yellow='\e[93m'
@@ -2850,6 +2850,14 @@ _save_ss_profile() {
         error "存在多个同名出口，请使用其他名称"
         return 1
     elif [ "$matches" -eq 1 ]; then
+        # 按覆盖前的档案判断是否在用，新参数要等用户重新选择后才会应用。
+        local previous usage
+        previous=$(jq -ce --arg name "$name" '.[] | select(.name == $name)' "$OUTBOUND_PROFILES_FILE") || return 1
+        if ! usage=$(profile_usage "$previous"); then
+            info "无法核实出口使用状态，覆盖后需重新选择才能生效。"
+        elif [ "$usage" = used ]; then
+            info "该出口正在使用，覆盖后需重新选择才能生效。"
+        fi
         read_prompt "出口 '$name' 已存在，确认覆盖？[y/N]: " confirm confirm || return 1
         if [[ "$confirm" != [Yy]* ]]; then info "已取消覆盖，原档案保留"; return 1; fi
     fi
@@ -3364,12 +3372,10 @@ select_and_apply_profile() {
         "$SELECTED_PROFILE_PASSWORD" "$SELECTED_PROFILE_METHOD"
 }
 
-# --- 删除已保存的 SS / SS2022 配置 ---
-# 只检查首出站和 AI 规则实际指向的出站。切换后保留的备用出站不阻止删除。
+# 覆盖提示和删除保护只检查首出站和 AI 规则实际指向的出站。
 # 同一连接可能有多份档案，不能依赖只标记唯一匹配项的菜单编号。
-check_profile_unused() {
-    local usage
-    usage=$(printf '%s' "$1" | jq -er --slurpfile cfg "$XRAY_CONFIG_PATH" \
+profile_usage() {
+    printf '%s' "$1" | jq -er --slurpfile cfg "$XRAY_CONFIG_PATH" \
         --arg rule "$AI_RULE_TAG" --arg geosite "$AI_GEOSITE" "$SS_ENDPOINT_JQ"'
         . as $profile |
         if ($cfg | length) != 1 or ($cfg[0].outbounds | type) != "array" then
@@ -3384,7 +3390,13 @@ check_profile_unused() {
                 (if .servers == null then . else .servers[] end) | ss_endpoint] as $active |
             if any($active[]; . as $ss | $profile | matches_ss($ss))
             then "used" else "free" end
-        end' 2>/dev/null) || { error "无法核实出口使用状态，已取消删除"; return 1; }
+        end' 2>/dev/null
+}
+
+# --- 删除已保存的 SS / SS2022 配置 ---
+check_profile_unused() {
+    local usage
+    usage=$(profile_usage "$1") || { error "无法核实出口使用状态，已取消删除"; return 1; }
     if [ "$usage" != free ]; then
         error "该出口正在使用，请先切换到其他出口再删除。"
         return 1
