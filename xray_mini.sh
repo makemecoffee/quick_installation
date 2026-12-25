@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # 脚本版本独立于 Xray 核心版本；每次发布脚本修改时递增此版本号。
-readonly SCRIPT_VERSION="1.3.0"
+readonly SCRIPT_VERSION="1.3.2"
 
 # --- 颜色定义 ---
 readonly red='\e[91m' green='\e[92m' yellow='\e[93m'
@@ -59,11 +59,12 @@ menu_divider() {
 }
 
 menu_item() {
-    printf '  %b%s)%b %s\n' "$green" "$1" "$none" "$2"
+    printf '  %b%s)%b %s' "$green" "$1" "$none" "$2"
+    if [ "$1" = "${3:-}" ]; then printf '  %b[当前]%b' "$yellow" "$none"; fi
+    printf '\n'
 }
 
 menu_back() {
-    menu_divider
     printf '  %b0)%b %s\n\n' "$cyan" "$none" "$1"
 }
 
@@ -73,12 +74,13 @@ menu_status() {
 
 show_ss_methods() {
     menu_header "SS 加密方式"
+    menu_divider
     menu_item 1 "2022-blake3-aes-128-gcm（默认）"
     menu_item 2 "2022-blake3-aes-256-gcm"
     menu_item 3 "2022-blake3-chacha20-poly1305"
-    echo
     menu_item 4 "aes-128-gcm"
     menu_item 5 "aes-256-gcm"
+    printf '\n'
 }
 
 # --- 全局变量 ---
@@ -1785,12 +1787,39 @@ _disable_geo_schedule() {
     success "Geo 定时更新已关闭"
 }
 
+# systemd 提供下次触发时间，cron 只有表达式，按服务器本地日期推算。
+next_geo_update() {
+    local frequency="$1" stamp now weekday hour days=0
+    if [ "$OS_TYPE" = debian ]; then
+        stamp=$(LC_ALL=C systemctl show xrm-geo-update.timer -p NextElapseUSecRealtime --value 2>/dev/null) || return 1
+        if [[ "$stamp" =~ ([0-9]{4}-[0-9]{2}-[0-9]{2})[[:space:]]([0-9]{2}:[0-9]{2}) ]]; then
+            printf '%s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+        elif [[ "$stamp" =~ ^[1-9][0-9]{14,16}$ ]]; then
+            date -d "@$((stamp / 1000000))" '+%Y-%m-%d %H:%M'
+        else
+            return 1
+        fi
+        return
+    fi
+    # 用当地中午定位目标日期，避免夏令时切换让午夜偏到前一天。
+    read -r now weekday hour < <(date '+%s %w %H') || return 1
+    case "$frequency" in
+        daily) if (( 10#$hour >= 4 )); then days=1; fi ;;
+        weekly)
+            days=$(((7 - weekday) % 7))
+            if (( days == 0 && 10#$hour >= 4 )); then days=7; fi ;;
+        *) return 1 ;;
+    esac
+    date -d "@$((now + (days * 24 + 12 - 10#$hour) * 3600))" '+%Y-%m-%d 04:00'
+}
+
 show_geo_schedule() {
-    local schedule="" enabled=false
+    local schedule="" enabled=false frequency="" next
     if [ "$OS_TYPE" = debian ]; then
         if geo_schedule_file_owned /etc/systemd/system/xrm-geo-update.timer; then
             schedule=$(sed -n 's/^OnCalendar=//p' /etc/systemd/system/xrm-geo-update.timer)
-            if systemctl is-enabled --quiet xrm-geo-update.timer && systemctl is-active --quiet xrm-geo-update.timer; then
+            if systemctl is-enabled --quiet xrm-geo-update.timer 2>/dev/null &&
+                systemctl is-active --quiet xrm-geo-update.timer 2>/dev/null; then
                 enabled=true
             fi
         fi
@@ -1805,16 +1834,17 @@ show_geo_schedule() {
         fi
     fi
     case "$schedule" in
-        'Sun *-*-* 04:00:00'|'0 4 * * 0') menu_status "Geo 更新计划：每周日 04:00（服务器本地时区）" ;;
-        '*-*-* 04:00:00'|'0 4 * * *') menu_status "Geo 更新计划：每日 04:00（服务器本地时区）" ;;
+        'Sun *-*-* 04:00:00'|'0 4 * * 0') frequency=weekly; menu_status "更新计划：每周日 04:00" ;;
+        '*-*-* 04:00:00'|'0 4 * * *') frequency=daily; menu_status "更新计划：每日 04:00" ;;
         '') menu_status "Geo 定时更新：未启用"; return 0 ;;
-        *) menu_status "Geo 更新计划已配置（服务器本地时区）" ;;
+        *) menu_status "更新计划：自定义" ;;
     esac
     if [ "$enabled" = true ]; then
-        menu_status "定时任务状态：已启用"
-        if [ "$OS_TYPE" = debian ]; then systemctl list-timers --all --no-pager xrm-geo-update.timer || true; fi
+        next=$(next_geo_update "$frequency" 2>/dev/null) || next="暂时无法获取"
+        menu_status "下次更新：$next"
+        menu_status "任务状态：已启用"
     else
-        menu_status "定时任务状态：未启用或调度服务未运行"
+        menu_status "任务状态：未启用或调度服务未运行"
     fi
 }
 
@@ -1825,7 +1855,6 @@ manage_geo_data() {
         show_geo_schedule || return 1
         menu_divider
         menu_item 1 "手动更新"
-        echo
         menu_item 2 "每周更新（周日 04:00）"
         menu_item 3 "每日更新（04:00）"
         menu_item 4 "关闭自动更新"
@@ -2614,8 +2643,8 @@ _delete_node() {
     choice=$(normalize_decimal "$choice" 0 "$node_count") || { error "无效的节点序号"; return 1; }
     if [ "$choice" -eq 0 ]; then info "已取消删除"; return 0; fi
     delete_tag=$(jq -er --argjson index "$((choice - 1))" '.nodes[$index].tag' "$NODES_META_FILE") || return 1
-    read_prompt "确认删除节点 '${delete_tag}' ? [Y/n]: " confirm confirm || return 1
-    if [[ "$confirm" =~ ^[Nn]$ ]]; then info "已取消删除"; return 0; fi
+    read_prompt "确认删除节点 '${delete_tag}'？[y/N]: " confirm confirm || return 1
+    if [[ "$confirm" != [Yy]* ]]; then info "已取消删除"; return 0; fi
 
     local config_candidate meta_candidate yaml_candidate
     config_candidate=$(mktemp) || return 1
@@ -2651,11 +2680,11 @@ _uninstall_xray() {
     echo
     
     local confirm
-    read_prompt "确认完全卸载 Xray? [Y/n]: " confirm confirm || {
+    read_prompt "确认完全卸载 Xray？[y/N]: " confirm confirm || {
         info "未收到确认，已取消卸载"
         return 1
     }
-    if [[ "$confirm" =~ ^[Nn]$ ]]; then
+    if [[ "$confirm" != [Yy]* ]]; then
         info "已取消卸载"
         return 0
     fi
@@ -2813,49 +2842,52 @@ _save_ss_profile() {
     validate_ss_password "$method" "$password" || return 1
     init_outbound_profiles || return 1
     
-    local temp
+    # 在同一把锁内检查重名、询问并写回，取消时不改档案和已应用的出口。
+    local matches confirm temp
+    matches=$(jq -er --arg name "$name" '[.[] | select(.name == $name)] | length' \
+        "$OUTBOUND_PROFILES_FILE") || return 1
+    if [ "$matches" -gt 1 ]; then
+        error "存在多个同名出口，请使用其他名称"
+        return 1
+    elif [ "$matches" -eq 1 ]; then
+        read_prompt "出口 '$name' 已存在，确认覆盖？[y/N]: " confirm confirm || return 1
+        if [[ "$confirm" != [Yy]* ]]; then info "已取消覆盖，原档案保留"; return 1; fi
+    fi
+
     temp=$(mktemp) || { error "创建临时文件失败"; return 1; }
     register_temp_file "$temp"
-    
-    # 检查是否已存在同名配置
-    # 名称通过 jq 参数传入，避免引号等字符被当作 jq 代码。
-    if jq -e --arg name "$name" '.[] | select(.name == $name)' "$OUTBOUND_PROFILES_FILE" >/dev/null 2>&1; then
-        # 更新已存在的配置
-        jq --arg name "$name" \
-           --arg server "$server" \
-           --arg port "$port" \
-           --arg password "$password" \
-           --arg method "$method" \
-           'map(if .name == $name then {
-               "name": $name,
-               "server": $server,
-               "port": $port,
-               "password": $password,
-               "method": $method
-            } else . end)' "$OUTBOUND_PROFILES_FILE" > "$temp" && atomic_replace_file "$temp" "$OUTBOUND_PROFILES_FILE"
-    else
-        # 添加新配置
-        jq --arg name "$name" \
-           --arg server "$server" \
-           --arg port "$port" \
-           --arg password "$password" \
-           --arg method "$method" \
-           '. += [{
-               "name": $name,
-               "server": $server,
-               "port": $port,
-               "password": $password,
-               "method": $method
-            }]' "$OUTBOUND_PROFILES_FILE" > "$temp" && atomic_replace_file "$temp" "$OUTBOUND_PROFILES_FILE"
-    fi
-    
-    if [ $? -eq 0 ]; then
+    if jq --arg name "$name" --arg server "$server" --arg port "$port" \
+        --arg password "$password" --arg method "$method" '
+        {name:$name, server:$server, port:$port, password:$password, method:$method} as $entry |
+        if any(.[]; .name == $name) then
+            map(if .name == $name then . + $entry else . end)
+        else . + [$entry] end' "$OUTBOUND_PROFILES_FILE" > "$temp" &&
+        atomic_replace_file "$temp" "$OUTBOUND_PROFILES_FILE"; then
         success "配置 '$name' 已保存"
     else
         error "保存配置失败"
         rm -f "$temp"
         return 1
     fi
+}
+
+# 统一比较 SS 连接参数。旧版单服务器数组和当前扁平写法等价，多服务器不猜测。
+readonly SS_ENDPOINT_JQ='
+    def ss_endpoint:
+        (if .servers == null then .
+         elif (.servers | type) == "array" and (.servers | length) == 1 then .servers[0]
+         else null end) |
+        if . == null then null
+        else {address, port:(try (.port | tonumber) catch null), method, password} end;
+    def matches_ss($ss):
+        .server == $ss.address and (try (.port | tonumber) catch null) == $ss.port and
+        (.method // "2022-blake3-aes-128-gcm") == $ss.method and .password == $ss.password;
+    def is_ai_rule($rule; $geosite):
+        .ruleTag == $rule or any(.domain[]?; . == $geosite);
+'
+
+same_json() {
+    jq -se 'length == 2 and .[0] == .[1]' "$1" "$2" >/dev/null
 }
 
 # --- 应用 直连出口 配置 ---
@@ -2865,6 +2897,10 @@ apply_direct_outbound() {
 
 _apply_direct_outbound() {
     local temp
+    if jq -e '.outbounds[0] | .tag == "direct" and .protocol == "freedom"' "$XRAY_CONFIG_PATH" >/dev/null; then
+        info "当前已是直连出口，无需重启"
+        return 0
+    fi
     temp=$(mktemp) || { error "创建临时文件失败"; return 1; }
     register_temp_file "$temp"
 
@@ -2901,6 +2937,15 @@ _apply_ss_outbound() {
     port=$(normalize_decimal "$port" 1 65535) || { error "无效的端口号"; return 1; }
     validate_ss_password "$method" "$password" || return 1
     
+    # 比较完整凭据，档案同名但连接参数已修改时仍需应用。
+    if jq -e --arg server "$server" --arg port "$port" --arg method "$method" --arg password "$password" \
+        "$SS_ENDPOINT_JQ"'
+        .outbounds[0] | .tag == "proxy" and .protocol == "shadowsocks" and
+        (.settings | ss_endpoint) == {address:$server, port:($port|tonumber), method:$method, password:$password}
+        ' "$XRAY_CONFIG_PATH" >/dev/null; then
+        info "当前已是该 SS 出口，无需重启"
+        return 0
+    fi
     local temp
     temp=$(mktemp) || { error "创建临时文件失败"; return 1; }
     register_temp_file "$temp"
@@ -3042,55 +3087,77 @@ sync_ai_sniffing() {
     jq '.config' "$pair" > "$config" && jq '.metadata' "$pair" > "$metadata"
 }
 
-show_current_outbound() {
-    local query label=""
-    # 从实际配置的首出站读取；只有凭据完全匹配时才使用档案名称。
-    query='
+# 状态行及 [当前] 用同一套匹配规则，选择页按正在显示的档案快照计算编号。
+# 只输出名称、地址和编号，不把密码带到终端。规则与元数据不一致时以配置为准。
+read_outbound_view() {
+    local scope="$1" field="$2" profiles="${3:-$OUTBOUND_PROFILES_FILE}" recorded="" query
+    if [ "$scope" = ai ] && [ -f "$NODES_META_FILE" ]; then
+        recorded=$(jq -er '.xrm_ai_routing.mode // "follow"' "$NODES_META_FILE" 2>/dev/null) || recorded=unknown
+    fi
+    query="$SS_ENDPOINT_JQ"'
+        def view($mode; $caption; $index): {mode:$mode, label:$caption, index:$index};
         def host:
             tostring | ltrimstr("[") | rtrimstr("]") |
             if contains(":") then "[" + . + "]" else . end;
-        .outbounds[0] as $out |
-        if $out == null then "未显式配置"
-        elif ($out.protocol == "freedom" or $out.protocol == "direct") then "直连"
-        elif $out.protocol == "shadowsocks" then
-            ($out.settings.address // $out.settings.servers[0].address) as $server |
-            ($out.settings.port // $out.settings.servers[0].port) as $port |
-            ($out.settings.method // $out.settings.servers[0].method // "未知加密") as $method |
-            ($out.settings.password // $out.settings.servers[0].password) as $password |
-            (($profiles[0] // []) | if type == "array" then . else [] end) as $stored |
-            [$stored[] | select(type == "object") |
-                select(.server == $server and (.port | tonumber?) == ($port | tonumber?) and
-                    (.method // "2022-blake3-aes-128-gcm") == $method and .password == $password) |
-                .name | select(type == "string" and length > 0)] as $names |
-            (if ($names | length) == 1 then $names[0]
-             elif ($method | startswith("2022-")) then "SS2022 出口" else "SS 出口" end) +
-            "（" + (($server // "未知地址") | host) + ":" + (($port // "?") | tostring) + "，" + $method + "）"
-        elif ($out.protocol == "blackhole" or $out.protocol == "block") then "阻断"
-        else "自定义出口 " + ($out.tag // "未命名") + "（" + ($out.protocol // "未知协议") + "）"
-        end | gsub("[\\r\\n\\t]"; " ")'
-    if [ -f "$OUTBOUND_PROFILES_FILE" ]; then
-        label=$(jq -r --slurpfile profiles "$OUTBOUND_PROFILES_FILE" "$query" "$XRAY_CONFIG_PATH" 2>/dev/null) || label=""
+        def ss_view:
+            (.settings | ss_endpoint) as $ss |
+            if $ss == null or $ss.address == null or $ss.port == null or $ss.password == null then
+                view("custom"; "自定义 SS 出口"; 0)
+            else
+                ($ss.method // "未知加密") as $method |
+                [$profiles[0] | select(type == "array") | to_entries[] |
+                    select(.value | type == "object") |
+                    select((.value | matches_ss($ss)) and (.value.name | type == "string" and length > 0))] as $hits |
+                (if ($hits | length) == 1 then $hits[0] else null end) as $match |
+                ($match.value.name // (if ($method | startswith("2022-")) then "SS2022 出口" else "SS 出口" end)) as $name |
+                view("profile";
+                    (if $scope == "ai" and $match != null then $name
+                     else $name + "（" + ($ss.address | host) + ":" + ($ss.port | tostring) + "，" + $method + "）" end);
+                    (if $match == null then 0 else $match.key + (if $scope == "ai" then 3 else 2 end) end))
+            end;
+        def regular_view:
+            if . == null then view("missing"; "未显式配置"; 0)
+            elif .protocol == "freedom" or .protocol == "direct" then view("direct"; "直连"; 1)
+            elif .protocol == "shadowsocks" then ss_view
+            elif .protocol == "blackhole" or .protocol == "block" then view("block"; "阻断"; 0)
+            else view("custom"; "自定义出口 " + (.tag // "未命名") + "（" + (.protocol // "未知协议") + "）"; 0)
+            end;
+        def ai_view:
+            [.routing.rules[]? | select(is_ai_rule($rule; $geosite))] as $rules |
+            $rules[0] as $r |
+            [.outbounds[]? | select(.tag == $r.outboundTag)] as $targets |
+            if (.routing.script // "") != "" then view("custom"; "自定义路由脚本"; 0)
+            elif ($rules | length) == 0 then view("follow"; "跟随选择出口"; 2)
+            elif ($rules | length) != 1 or $r.ruleTag != $rule or $r.domain != [$geosite] or
+                ($r | del(.type,.ruleTag,.domain,.outboundTag)) != {} then
+                view("custom"; "自定义规则，请检查配置"; 0)
+            elif ($targets | length) != 1 then view("invalid"; "目标出口缺失或重复"; 0)
+            elif $r.outboundTag == "direct" and $targets[0].protocol == "freedom" then view("direct"; "直连"; 1)
+            elif $r.outboundTag == $ai and $targets[0].protocol == "shadowsocks" then $targets[0] | ss_view
+            else view("custom"; "自定义出口 " + ($r.outboundTag // "未知"); 0) end;
+        if $scope == "ai" then ai_view else .outbounds[0] | regular_view end |
+        if $field == "index" then .index
+        else (.label + (if $scope == "ai" and $recorded != "" and $recorded != .mode
+            then "（与记录不一致）" else "" end)) | gsub("[\u0000-\u001f\u007f]"; " ") end'
+    local -a args=(-er --arg scope "$scope" --arg field "$field" --arg recorded "$recorded"
+        --arg rule "$AI_RULE_TAG" --arg ai "$AI_OUTBOUND_TAG" --arg geosite "$AI_GEOSITE")
+    if [ -f "$profiles" ] && jq "${args[@]}" --slurpfile profiles "$profiles" "$query" \
+        "$XRAY_CONFIG_PATH" 2>/dev/null; then
+        return 0
     fi
-    if [ -z "$label" ]; then
-        label=$(jq -r --argjson profiles '[[]]' "$query" "$XRAY_CONFIG_PATH" 2>/dev/null) || label="无法读取配置"
-    fi
+    jq "${args[@]}" --argjson profiles '[[]]' "$query" "$XRAY_CONFIG_PATH" 2>/dev/null
+}
+
+show_current_outbound() {
+    local label
+    label=$(read_outbound_view regular label) || label="无法读取配置"
     menu_status "当前出口：$label"
 }
 
 show_ai_routing_status() {
-    local metadata mode name
-    metadata=$(mktemp) || return 1
-    register_temp_file "$metadata"
-    read_ai_metadata "$metadata" || return 1
-    mode=$(jq -r '.xrm_ai_routing.mode // "follow"' "$metadata") || return 1
-    case "$mode" in
-        follow) menu_status "当前 AI 分流：跟随选择出口" ;;
-        direct) menu_status "当前 AI 分流：直连" ;;
-        profile)
-            name=$(jq -r '.xrm_ai_routing.profile_name // "已指定出口"' "$metadata") || return 1
-            menu_status "当前 AI 分流：$name" ;;
-    esac
-    rm -f "$metadata"
+    local label
+    label=$(read_outbound_view ai label) || return 1
+    menu_status "当前 AI 分流：$label"
 }
 
 apply_ai_routing() {
@@ -3124,7 +3191,7 @@ _apply_ai_routing() {
     register_temp_file "$candidate"
     if ! jq --arg mode "$mode" --arg ai "$AI_OUTBOUND_TAG" --arg rule "$AI_RULE_TAG" \
         --arg geosite "$AI_GEOSITE" --argjson owned "$owned" --argjson outbound "$outbound" \
-        --slurpfile metadata "$metadata" '
+        --slurpfile metadata "$metadata" "$SS_ENDPOINT_JQ"'
         (.outbounds // []) as $outbounds |
         (.routing.rules // []) as $all_rules |
         if ((.routing.script // "") != "") then error("当前使用路由脚本，请手动配置 AI 分流")
@@ -3141,6 +3208,7 @@ _apply_ai_routing() {
             if $mode == "profile" then
                 if any(.outbounds[]; .tag == $ai and .protocol != "shadowsocks") then
                     error("AI 专用出站类型异常，未覆盖")
+                elif any(.outbounds[]; .tag == $ai and (.settings | ss_endpoint) == $outbound.settings) then .
                 else
                     ([.outbounds[] | select(.tag == $ai)] | .[0] // {}) as $previous |
                     .outbounds = ([.outbounds[] | select(.tag != $ai)] + [$previous + $outbound])
@@ -3194,6 +3262,14 @@ _apply_ai_routing() {
         if $mode == "profile" then .xrm_ai_routing.profile_name = $name
         else del(.xrm_ai_routing.profile_name) end' "$metadata" > "$meta_next" || return 1
     sync_ai_sniffing "$candidate" "$meta_next" || return 1
+    # 即使名称没变也检查路由、嗅探和密码。仅档案名称变化时只更新元数据。
+    if same_json "$XRAY_CONFIG_PATH" "$candidate"; then
+        if ! same_json "$metadata" "$meta_next"; then
+            atomic_replace_file "$meta_next" "$NODES_META_FILE" || { error "保存 AI 分流状态失败"; return 1; }
+        fi
+        info "AI 分流配置未变化，无需重启"
+        return 0
+    fi
     resolve_xray_asset_context || return 1
     commit_xray_state "$candidate" "$meta_next" "" "$GEO_ASSET_PRIMARY" || return 1
     success "AI 分流设置已应用"
@@ -3204,16 +3280,17 @@ _apply_ai_routing() {
 }
 
 select_ai_outbound() {
-    local snapshot count choice index profile
+    local snapshot count choice index profile current
     menu_header "AI 分流"
     menu_divider
     snapshot=$(mktemp) || return 1
     register_temp_file "$snapshot"
     write_profile_snapshot "$snapshot" || return 1
     count=$(jq 'length' "$snapshot") || return 1
-    menu_item 1 "直连"
-    menu_item 2 "跟随选择出口（默认）"
-    show_profile_items "$snapshot" 3
+    current=$(read_outbound_view ai index "$snapshot") || current=0
+    menu_item 1 "直连" "$current"
+    menu_item 2 "跟随选择出口（默认）" "$current"
+    show_profile_items "$snapshot" 3 "$current"
     menu_back "返回"
     read_prompt "请选择 AI 出口 [0-$((count + 2))]: " choice || return 1
     case "$choice" in
@@ -3233,8 +3310,11 @@ select_ai_outbound() {
 }
 
 show_profile_items() {
-    jq -r --argjson start "$2" --arg color "$(printf '%b' "$green")" --arg reset "$(printf '%b' "$none")" '
-        to_entries[] | "  \($color)\(.key + $start))\($reset) \(.value.name) - \(.value.server):\(.value.port)"' "$1"
+    jq -r --argjson start "$2" --argjson current "${3:-0}" --arg mark "$(printf '%b' "$yellow")" \
+        --arg color "$(printf '%b' "$green")" --arg reset "$(printf '%b' "$none")" '
+        to_entries[] | (.key + $start) as $n |
+        "  \($color)\($n))\($reset) \(.value.name) - \(.value.server):\(.value.port)" +
+        (if $n == $current then "  \($mark)[当前]\($reset)" else "" end)' "$1"
 }
 
 # --- 查看已保存的 SS / SS2022 配置 ---
@@ -3258,15 +3338,16 @@ list_ss_profiles() {
 
 # --- 选择并应用已保存的配置 ---
 select_and_apply_profile() {
-    local snapshot count choice index profile
+    local snapshot count choice index profile current
     menu_header "选择出口"
     menu_divider
     snapshot=$(mktemp) || return 1
     register_temp_file "$snapshot"
     write_profile_snapshot "$snapshot" || return 1
     count=$(jq 'length' "$snapshot") || return 1
-    menu_item 1 "直连"
-    show_profile_items "$snapshot" 2
+    current=$(read_outbound_view regular index "$snapshot") || current=0
+    menu_item 1 "直连" "$current"
+    show_profile_items "$snapshot" 2 "$current"
     menu_back "返回"
     read_prompt "请选择出口 [0-$((count + 1))]: " choice || return 1
     case "$choice" in ''|0) return 0 ;; esac
@@ -3284,6 +3365,32 @@ select_and_apply_profile() {
 }
 
 # --- 删除已保存的 SS / SS2022 配置 ---
+# 只检查首出站和 AI 规则实际指向的出站。切换后保留的备用出站不阻止删除。
+# 同一连接可能有多份档案，不能依赖只标记唯一匹配项的菜单编号。
+check_profile_unused() {
+    local usage
+    usage=$(printf '%s' "$1" | jq -er --slurpfile cfg "$XRAY_CONFIG_PATH" \
+        --arg rule "$AI_RULE_TAG" --arg geosite "$AI_GEOSITE" "$SS_ENDPOINT_JQ"'
+        . as $profile |
+        if ($cfg | length) != 1 or ($cfg[0].outbounds | type) != "array" then
+            error("无法读取出站配置")
+        else
+            $cfg[0] |
+            [.routing.rules[]? | select(is_ai_rule($rule; $geosite)) |
+                .outboundTag | select(type == "string" and length > 0)] as $tags |
+            [.outbounds | to_entries[] |
+                select(.key == 0 or (.value.tag as $tag | $tags | index($tag) != null)) |
+                .value | select(.protocol == "shadowsocks") | .settings |
+                (if .servers == null then . else .servers[] end) | ss_endpoint] as $active |
+            if any($active[]; . as $ss | $profile | matches_ss($ss))
+            then "used" else "free" end
+        end' 2>/dev/null) || { error "无法核实出口使用状态，已取消删除"; return 1; }
+    if [ "$usage" != free ]; then
+        error "该出口正在使用，请先切换到其他出口再删除。"
+        return 1
+    fi
+}
+
 delete_ss_profile() {
     with_xrm_lock _delete_ss_profile "$@"
 }
@@ -3317,13 +3424,14 @@ _delete_ss_profile() {
         return 1
     }
     
+    check_profile_unused "$profile" || return 1
     local name
     name=$(printf '%s' "$profile" | jq -r '.name')
     
     # 二次确认
     local confirm
-    read_prompt "确认删除配置 '$name'? [Y/n]: " confirm confirm || return 1
-    if [[ "$confirm" =~ ^[Nn]$ ]]; then
+    read_prompt "确认删除配置 '$name'？[y/N]: " confirm confirm || return 1
+    if [[ "$confirm" != [Yy]* ]]; then
         info "已取消删除"
         return 0
     fi
@@ -3332,7 +3440,11 @@ _delete_ss_profile() {
     temp=$(mktemp) || { error "创建临时文件失败"; return 1; }
     register_temp_file "$temp"
     
-    jq --argjson index "$index" 'del(.[$index])' "$OUTBOUND_PROFILES_FILE" > "$temp" &&
+    # 等待用户确认期间配置或档案可能被手工编辑，再核对一次。
+    check_profile_unused "$profile" || return 1
+    printf '%s' "$profile" | jq -e --argjson index "$index" --slurpfile profiles "$OUTBOUND_PROFILES_FILE" '
+        if $profiles[0][$index] == . then $profiles[0] | del(.[$index])
+        else error("出口档案已变化，请重新选择") end' > "$temp" &&
         atomic_replace_file "$temp" "$OUTBOUND_PROFILES_FILE"
     
     if [ $? -eq 0 ]; then
@@ -3353,7 +3465,6 @@ change_outbound() {
         menu_item 1 "添加出口"
         menu_item 2 "查看出口"
         menu_item 3 "删除出口"
-        echo
         menu_item 4 "选择出口"
         menu_item 5 "AI 分流"
         menu_back "返回主菜单"
@@ -3367,7 +3478,9 @@ change_outbound() {
             menu_divider
             menu_item 1 "粘贴 SS URI（含 SS2022）"
             menu_item 2 "手动填写"
-            read_prompt "请选择配置方式 [1-2]: " profile_input_mode || return 1
+            menu_back "返回"
+            read_prompt "请选择配置方式 [0-2]: " profile_input_mode || return 1
+            case "$profile_input_mode" in ''|0) continue ;; esac
 
             local ss_name ss_server ss_port ss_password ss_method
             if [ "$profile_input_mode" = "1" ]; then
@@ -3559,17 +3672,12 @@ manage_outbound_strategy() {
         menu_header "出站策略"
         menu_status "当前直连策略：$(direct_strategy_label "$current")"
         menu_divider
-        menu_item 1 "$(direct_strategy_label 1)"
-        menu_item 2 "$(direct_strategy_label 2)"
-        echo
-        menu_item 3 "$(direct_strategy_label 3)"
-        menu_item 4 "$(direct_strategy_label 4)"
-        echo
-        menu_item D "恢复$(direct_strategy_label D)"
+        local mode
+        for mode in 1 2 3 4; do
+            menu_item "$mode" "$(direct_strategy_label "$mode")" "$current"
+        done
+        menu_item D "恢复$(direct_strategy_label D)" "$current"
         menu_back "返回主菜单"
-        printf '%s\n' "  适用于本机直连和 AI 直连的域名请求。" \
-            "  双栈优先级仅对 TCP 生效，SS 远端不受影响。" \
-            "  更改策略会重启 Xray，现有连接会短暂中断。"
         read_prompt "请选择策略 [0-4/D]: " choice || return 1
         case "$choice" in
             ''|0) return 0 ;;
@@ -3646,7 +3754,6 @@ manage_xray() {
         menu_item 2 "重启 Xray"
         menu_item 3 "查看状态"
         menu_item 4 "更新 Geo 数据"
-        echo
         printf '  %b5) 卸载 Xray%b\n' "$red" "$none"
         menu_back "返回主菜单"
         local management_choice
@@ -3828,6 +3935,20 @@ _update_script() {
 }
 
 # --- 主菜单 ---
+show_runtime_summary() {
+    local state="未知" color="$yellow" count status=0
+    if [[ "${OS_TYPE:-}" == debian || "${OS_TYPE:-}" == alpine ]]; then
+        xray_service_is_active >/dev/null 2>&1 || status=$?
+        case "$status" in
+            0) state="运行中"; color="$green" ;;
+            3) state="已停止"; color="$red" ;;
+        esac
+    fi
+    # 与“查看节点”使用同一个档案，手工添加的入站不计入脚本节点。
+    count=$(jq -er '.nodes | select(type == "array") | length' "$NODES_META_FILE" 2>/dev/null) || count="未知"
+    printf '  运行状态: %b%s%b    节点数量: %s\n' "$color" "$state" "$none" "$count"
+}
+
 show_menu() {
     local xray_version=""
     if [ -x "$XRAY_BINARY_PATH" ]; then
@@ -3835,13 +3956,12 @@ show_menu() {
     fi
     menu_header "Xray 管理面板"
     printf '  %b脚本版本: v%s    Xray 版本: %s%b\n' "$magenta" "$SCRIPT_VERSION" "${xray_version:-未知}" "$none"
+    show_runtime_summary
     menu_divider
     menu_item 1 "新增节点"
     menu_item 2 "管理节点"
-    echo
     menu_item 3 "管理出口"
     menu_item 4 "出站策略"
-    echo
     menu_item 5 "管理 Xray"
     menu_item 6 "更新脚本"
     menu_back "退出脚本"
