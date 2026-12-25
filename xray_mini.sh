@@ -1,15 +1,86 @@
 #!/bin/bash
 
 # 脚本版本独立于 Xray 核心版本；每次发布脚本修改时递增此版本号。
-readonly SCRIPT_VERSION="1.2.2"
+readonly SCRIPT_VERSION="1.3.0"
 
 # --- 颜色定义 ---
 readonly red='\e[91m' green='\e[92m' yellow='\e[93m'
 readonly magenta='\e[95m' cyan='\e[96m' none='\e[0m'
 # --- 提示函数 ---
-error() { echo -e "\n${red}$1${none}\n" >&2; }
-info() { echo -e "\n${yellow}$1${none}\n"; }
-success() { echo -e "\n${green}$1${none}\n"; }
+error() { printf '\n%b%s%b\n\n' "$red" "$1" "$none" >&2; }
+info() { printf '\n%b%s%b\n\n' "$yellow" "$1" "$none"; }
+success() { printf '\n%b%s%b\n\n' "$green" "$1" "$none"; }
+
+# jq 会把残缺的 UTF-8 字节替换成 �。写入配置前比较原文，避免保存乱码。
+input_is_utf8() {
+    local LC_ALL=C decoded
+    [[ "$1" == *[$'\x80'-$'\xff']* ]] || return 0
+    decoded=$(printf '%s' "$1" | jq -Rsj .) || return 1
+    [ "$decoded" = "$1" ]
+}
+
+# 交互时由 Readline 按字符编辑。密码仍使用静默读取，管道输入不启用行编辑。
+read_prompt() {
+    local input_line utf8_probe=$'\xe4\xb8\xad' kind="${3:-text}"
+    if [[ -t 0 && ${#utf8_probe} != 1 ]]; then
+        local LC_ALL=C.UTF-8
+    fi
+    while true; do
+        if [ "$kind" = secret ]; then
+            IFS= read -r -s -p "$1" input_line || return 1
+            echo
+        elif [[ -t 0 ]]; then
+            read -e -r -p "$1" input_line || return 1
+        else
+            read -r input_line || return 1
+        fi
+        if ! input_is_utf8 "$input_line"; then
+            error "输入含有不完整的 UTF-8 字符，请检查终端编码后重新输入"
+        elif [[ "$kind" != secret && "$input_line" == *[[:cntrl:]]* ]]; then
+            error "输入含有控制字符，请重新输入"
+        elif [[ "$kind" == confirm && ! "$input_line" =~ ^([Yy]([Ee][Ss])?|[Nn]([Oo])?)?$ ]]; then
+            error "请输入 y 或 n，直接回车使用默认选项"
+        else
+            if [[ "$kind" == confirm && "$input_line" == [Nn]* ]]; then input_line=n; fi
+            printf -v "$2" '%s' "$input_line"
+            return 0
+        fi
+        [[ -t 0 ]] || return 1
+    done
+}
+
+# 单列菜单适配窄屏 SSH。动态内容用 %s 原样输出，避免解释名称中的反斜杠。
+menu_header() {
+    printf '\n%b  %s%b\n' "$cyan" "$1" "$none"
+}
+
+menu_divider() {
+    printf '%b  ────────────────────────────────────%b\n' "$cyan" "$none"
+}
+
+menu_item() {
+    printf '  %b%s)%b %s\n' "$green" "$1" "$none" "$2"
+}
+
+menu_back() {
+    menu_divider
+    printf '  %b0)%b %s\n\n' "$cyan" "$none" "$1"
+}
+
+menu_status() {
+    printf '  %b%s%b\n' "$yellow" "$1" "$none"
+}
+
+show_ss_methods() {
+    menu_header "SS 加密方式"
+    menu_item 1 "2022-blake3-aes-128-gcm（默认）"
+    menu_item 2 "2022-blake3-aes-256-gcm"
+    menu_item 3 "2022-blake3-chacha20-poly1305"
+    echo
+    menu_item 4 "aes-128-gcm"
+    menu_item 5 "aes-256-gcm"
+}
+
 # --- 全局变量 ---
 SERVER_IP=""
 TEMP_FILES=()
@@ -1031,7 +1102,7 @@ perform_geo_update() {
     ACTIVE_GEO_TRANSACTION=()
     rm -rf -- "$backup"
     success "GeoIP / GeoSite 数据已校验并更新"
-    info "GeoIP: $ip_path\nGeoSite: $site_path"
+    info "GeoIP: $ip_path"$'\n'"GeoSite: $site_path"
 }
 
 _update_geo_data() {
@@ -1209,7 +1280,7 @@ _upgrade_xray() {
         success "当前已是最新正式版或更高版本，无需升级"
         return 0
     fi
-    read -r -p "确认升级到 v${target_version}? [Y/n]: " confirm || return 1
+    read_prompt "确认升级到 v${target_version}? [Y/n]: " confirm confirm || return 1
     if [[ "$confirm" =~ ^[Nn]$ ]]; then
         info "已取消升级"
         return 0
@@ -1258,7 +1329,7 @@ _upgrade_xray() {
 get_server_address() {
     if [ -n "$SERVER_IP" ]; then
         # 如果已经设置过，询问是否继续使用
-        read -r -p "继续使用之前的地址 ($SERVER_IP)? [Y/n]: " reuse || return 1
+        read_prompt "继续使用之前的地址 ($SERVER_IP)? [Y/n]: " reuse confirm || return 1
         if [[ ! "$reuse" =~ ^[Nn]$ ]]; then
             return 0
         fi
@@ -1276,10 +1347,10 @@ get_server_address() {
         info "检测到服务器 IP: $detected_ip"
     fi
     
-    read -r -p "使用 1)IP , 2)域名  [1/2]: " use_domain || return 1
+    read_prompt "使用 1)IP , 2)域名  [1/2]: " use_domain || return 1
     
     if [ "$use_domain" = "2" ]; then
-        read -r -p "请输入域名: " DOMAIN || return 1
+        read_prompt "请输入域名: " DOMAIN || return 1
         
         if [ -z "$DOMAIN" ]; then
             error "域名不能为空"
@@ -1290,18 +1361,18 @@ get_server_address() {
         success "使用域名: $SERVER_IP"
     else
         if [ -n "$detected_ip" ]; then
-            read -r -p "使用检测到的 IP ($detected_ip)? [Y/n]: " use_detected || return 1
+            read_prompt "使用检测到的 IP ($detected_ip)? [Y/n]: " use_detected confirm || return 1
             if [[ ! "$use_detected" =~ ^[Nn]$ ]]; then
                 SERVER_IP="$detected_ip"
             else
-                read -r -p "请输入服务器 IP: " SERVER_IP || return 1
+                read_prompt "请输入服务器 IP: " SERVER_IP || return 1
                 if [ -z "$SERVER_IP" ]; then
                     error "IP 地址不能为空"
                     return 1
                 fi
             fi
         else
-            read -r -p "请输入服务器 IP: " SERVER_IP || return 1
+            read_prompt "请输入服务器 IP: " SERVER_IP || return 1
             if [ -z "$SERVER_IP" ]; then
                 error "IP 地址不能为空"
                 return 1
@@ -1313,10 +1384,10 @@ get_server_address() {
 
 # --- 选择使用 IP 还是域名 ---
 get_domain() {
-    read -r -p "使用 1)IP , 2)域名  [1/2]: " use_domain || return 1
+    read_prompt "使用 1)IP , 2)域名  [1/2]: " use_domain || return 1
     
     if [ "$use_domain" = "2" ]; then
-        read -r -p "请输入域名: " DOMAIN || return 1
+        read_prompt "请输入域名: " DOMAIN || return 1
         
         if [ -z "$DOMAIN" ]; then
             error "域名不能为空"
@@ -1734,30 +1805,32 @@ show_geo_schedule() {
         fi
     fi
     case "$schedule" in
-        'Sun *-*-* 04:00:00'|'0 4 * * 0') info "Geo 更新计划：每周日 04:00（服务器本地时区）" ;;
-        '*-*-* 04:00:00'|'0 4 * * *') info "Geo 更新计划：每日 04:00（服务器本地时区）" ;;
-        '') info "Geo 定时更新：未启用"; return 0 ;;
-        *) info "Geo 更新计划已配置（服务器本地时区）" ;;
+        'Sun *-*-* 04:00:00'|'0 4 * * 0') menu_status "Geo 更新计划：每周日 04:00（服务器本地时区）" ;;
+        '*-*-* 04:00:00'|'0 4 * * *') menu_status "Geo 更新计划：每日 04:00（服务器本地时区）" ;;
+        '') menu_status "Geo 定时更新：未启用"; return 0 ;;
+        *) menu_status "Geo 更新计划已配置（服务器本地时区）" ;;
     esac
     if [ "$enabled" = true ]; then
-        info "定时任务状态：已启用"
+        menu_status "定时任务状态：已启用"
         if [ "$OS_TYPE" = debian ]; then systemctl list-timers --all --no-pager xrm-geo-update.timer || true; fi
     else
-        info "定时任务状态：未启用或调度服务未运行"
+        menu_status "定时任务状态：未启用或调度服务未运行"
     fi
 }
 
 manage_geo_data() {
     local choice
     while true; do
-        echo -e "\n${cyan}=== 更新 Geo 数据 ===${none}\n"
+        menu_header "更新 Geo 数据"
         show_geo_schedule || return 1
-        echo "1) 手动更新"
-        echo "2) 每周更新（周日 04:00）"
-        echo "3) 每日更新（04:00）"
-        echo "4) 关闭自动更新"
-        echo "0) 返回"
-        read -r -p "请选择操作 [0-4]: " choice || return 1
+        menu_divider
+        menu_item 1 "手动更新"
+        echo
+        menu_item 2 "每周更新（周日 04:00）"
+        menu_item 3 "每日更新（04:00）"
+        menu_item 4 "关闭自动更新"
+        menu_back "返回"
+        read_prompt "请选择操作 [0-4]: " choice || return 1
         case "$choice" in
             1) update_geo_data true ;;
             2) enable_geo_schedule weekly ;;
@@ -2152,7 +2225,7 @@ _add_ss_node() {
     local tag port password method port_source
     
     # 端口自定义
-    read -r -p "请输入端口 (默认: 443): " port || return 1
+    read_prompt "请输入端口 (默认: 443): " port || return 1
     if [ -z "$port" ]; then
         port=443
         port_source="default"
@@ -2170,17 +2243,13 @@ _add_ss_node() {
     fi
     
     # 节点标签
-    read -r -p "请输入节点标签 (默认: ss-${port}): " tag || return 1
+    read_prompt "请输入节点标签 (默认: ss-${port}): " tag || return 1
     [ -z "$tag" ] && tag="ss-${port}"
     check_tag_available "$tag" || return 1
 
     # 选择加密方式
-    echo "1) 2022-blake3-aes-128-gcm"
-    echo "2) 2022-blake3-aes-256-gcm"
-    echo "3) 2022-blake3-chacha20-poly1305"
-    echo "4) aes-128-gcm"
-    echo "5) aes-256-gcm"
-    read -r -p "请选择加密方式 [1-5，默认: 1]: " method || return 1
+    show_ss_methods
+    read_prompt "请选择加密方式 [1-5，默认: 1]: " method || return 1
     case "${method:-1}" in
         1)
             method="2022-blake3-aes-128-gcm"
@@ -2205,8 +2274,7 @@ _add_ss_node() {
     info "加密方法: $method"
     
     # 密码自定义
-    IFS= read -r -s -p "请输入密码 (留空自动生成): " password || return 1
-    echo
+    read_prompt "请输入密码 (留空自动生成): " password secret || return 1
     if [ -z "$password" ]; then
         password=$(generate_ss_password "$method") || { error "生成 SS 密码失败"; return 1; }
         [ -n "$password" ] || { error "生成 SS 密码为空"; return 1; }
@@ -2284,7 +2352,7 @@ _add_reality_node() {
     local tag port uuid target domain private_key public_key short_id port_source
     
     # 端口自定义
-    read -r -p "端口 (默认: 443): " port || return 1
+    read_prompt "端口 (默认: 443): " port || return 1
     if [ -z "$port" ]; then
         port=443
         port_source="default"
@@ -2302,12 +2370,12 @@ _add_reality_node() {
     fi
     
     # 节点标签
-    read -r -p "请输入节点标签 (默认: vvr-${port}): " tag || return 1
+    read_prompt "请输入节点标签 (默认: vvr-${port}): " tag || return 1
     [ -z "$tag" ] && tag="vvr-${port}"
     check_tag_available "$tag" || return 1
     
     # UUID 自定义
-    read -r -p "请输入 UUID (留空自动生成): " uuid || return 1
+    read_prompt "请输入 UUID (留空自动生成): " uuid || return 1
     if [ -z "$uuid" ]; then
         if ! uuid=$(generate_uuid) || [ -z "$uuid" ]; then
             error "UUID 生成失败"
@@ -2367,18 +2435,18 @@ _add_reality_node() {
     
     # SNI 域名自定义
     # 不把某个具体网站当成已确认可用的目标；由用户在服务器选择。
-    read -r -p "SNI（目标接受的域名，必填，不支持 * 通配符）: " domain || return 1
+    read_prompt "SNI（目标接受的域名，必填，不支持 * 通配符）: " domain || return 1
     if [ -z "$domain" ] || [[ "$domain" == *'*'* ]]; then
         error "请填写非空且不含 * 的 SNI"
         return 1
     fi
 
     # 官方现名 target；dest 仍被文档列为别名。这里采用现名。
-    read -r -p "target（默认: ${domain}:443）: " target || return 1
+    read_prompt "target（默认: ${domain}:443）: " target || return 1
     [ -z "$target" ] && target="${domain}:443"
     
     # Short ID 自定义
-    read -r -p "请输入 Short ID (留空自动生成): " short_id || return 1
+    read_prompt "请输入 Short ID (留空自动生成): " short_id || return 1
     if [ -z "$short_id" ]; then
         if command -v openssl >/dev/null 2>&1; then
             short_id=$(openssl rand -hex 4)
@@ -2495,7 +2563,8 @@ list_nodes() {
         return 0
     fi
     
-    echo -e "\n${cyan}=== 节点列表 (共 $node_count 个) ===${none}\n"
+    menu_header "节点列表（共 $node_count 个）"
+    menu_divider
     
     local index=1
     local nodes_json
@@ -2506,7 +2575,7 @@ list_nodes() {
         local share_link=$(echo "$node" | jq -r '.share_link')
         local yaml_config=$(echo "$node" | jq -r '.yaml_config')
         
-        echo -e "${green}[$index]${none} ${magenta}$tag${none}"
+        menu_item "$index" "$tag"
         if [ -n "$share_link" ] && [ "$share_link" != null ]; then
             echo -e "${cyan}Shadowrocket URI:${none}"
             printf '%s\n' "$share_link"
@@ -2536,14 +2605,16 @@ _delete_node() {
     local node_count choice confirm delete_tag
     node_count=$(jq -er '.nodes | length' "$NODES_META_FILE") || return 1
     if [ "$node_count" -eq 0 ]; then info "暂无节点"; return 0; fi
-    echo -e "\n${cyan}=== 选择要删除的节点 ===${none}\n"
-    jq -r '.nodes | to_entries[] | "[\(.key + 1)] \(.value.tag)"' "$NODES_META_FILE" || return 1
-    echo "[0] 取消"
-    read -r -p "请输入要删除的节点序号: " choice || return 1
+    menu_header "选择要删除的节点"
+    menu_divider
+    jq -r --arg color "$(printf '%b' "$green")" --arg reset "$(printf '%b' "$none")" '
+        .nodes | to_entries[] | "  \($color)\(.key + 1))\($reset) \(.value.tag)"' "$NODES_META_FILE" || return 1
+    menu_back "取消"
+    read_prompt "请输入要删除的节点序号: " choice || return 1
     choice=$(normalize_decimal "$choice" 0 "$node_count") || { error "无效的节点序号"; return 1; }
     if [ "$choice" -eq 0 ]; then info "已取消删除"; return 0; fi
     delete_tag=$(jq -er --argjson index "$((choice - 1))" '.nodes[$index].tag' "$NODES_META_FILE") || return 1
-    read -r -p "确认删除节点 '${delete_tag}' ? [Y/n]: " confirm || return 1
+    read_prompt "确认删除节点 '${delete_tag}' ? [Y/n]: " confirm confirm || return 1
     if [[ "$confirm" =~ ^[Nn]$ ]]; then info "已取消删除"; return 0; fi
 
     local config_candidate meta_candidate yaml_candidate
@@ -2580,7 +2651,7 @@ _uninstall_xray() {
     echo
     
     local confirm
-    read -r -p "确认完全卸载 Xray? [Y/n]: " confirm || {
+    read_prompt "确认完全卸载 Xray? [Y/n]: " confirm confirm || {
         info "未收到确认，已取消卸载"
         return 1
     }
@@ -2971,10 +3042,6 @@ sync_ai_sniffing() {
     jq '.config' "$pair" > "$config" && jq '.metadata' "$pair" > "$metadata"
 }
 
-print_outbound_status() {
-    printf '%b%s%b\n' "$yellow" "$1" "$none"
-}
-
 show_current_outbound() {
     local query label=""
     # 从实际配置的首出站读取；只有凭据完全匹配时才使用档案名称。
@@ -3007,7 +3074,7 @@ show_current_outbound() {
     if [ -z "$label" ]; then
         label=$(jq -r --argjson profiles '[[]]' "$query" "$XRAY_CONFIG_PATH" 2>/dev/null) || label="无法读取配置"
     fi
-    print_outbound_status "当前出口：$label"
+    menu_status "当前出口：$label"
 }
 
 show_ai_routing_status() {
@@ -3017,11 +3084,11 @@ show_ai_routing_status() {
     read_ai_metadata "$metadata" || return 1
     mode=$(jq -r '.xrm_ai_routing.mode // "follow"' "$metadata") || return 1
     case "$mode" in
-        follow) print_outbound_status "当前 AI 分流：跟随选择出口" ;;
-        direct) print_outbound_status "当前 AI 分流：直连" ;;
+        follow) menu_status "当前 AI 分流：跟随选择出口" ;;
+        direct) menu_status "当前 AI 分流：直连" ;;
         profile)
             name=$(jq -r '.xrm_ai_routing.profile_name // "已指定出口"' "$metadata") || return 1
-            print_outbound_status "当前 AI 分流：$name" ;;
+            menu_status "当前 AI 分流：$name" ;;
     esac
     rm -f "$metadata"
 }
@@ -3138,16 +3205,17 @@ _apply_ai_routing() {
 
 select_ai_outbound() {
     local snapshot count choice index profile
-    echo -e "\n${cyan}=== AI 分流 ===${none}\n"
+    menu_header "AI 分流"
+    menu_divider
     snapshot=$(mktemp) || return 1
     register_temp_file "$snapshot"
     write_profile_snapshot "$snapshot" || return 1
     count=$(jq 'length' "$snapshot") || return 1
-    echo "1) 直连"
-    echo "2) 跟随选择出口（默认）"
-    jq -r 'to_entries[] | "\(.key + 3)) \(.value.name) - \(.value.server):\(.value.port)"' "$snapshot"
-    echo "0) 返回"
-    read -r -p "请选择 AI 出口 [0-$((count + 2))]: " choice || return 1
+    menu_item 1 "直连"
+    menu_item 2 "跟随选择出口（默认）"
+    show_profile_items "$snapshot" 3
+    menu_back "返回"
+    read_prompt "请选择 AI 出口 [0-$((count + 2))]: " choice || return 1
     case "$choice" in
         ''|0) return 0 ;;
         1) apply_ai_routing direct; return $? ;;
@@ -3164,6 +3232,11 @@ select_ai_outbound() {
     apply_ai_routing profile "$profile"
 }
 
+show_profile_items() {
+    jq -r --argjson start "$2" --arg color "$(printf '%b' "$green")" --arg reset "$(printf '%b' "$none")" '
+        to_entries[] | "  \($color)\(.key + $start))\($reset) \(.value.name) - \(.value.server):\(.value.port)"' "$1"
+}
+
 # --- 查看已保存的 SS / SS2022 配置 ---
 list_ss_profiles() {
     init_outbound_profiles || return 1
@@ -3176,9 +3249,9 @@ list_ss_profiles() {
         return 1
     fi
     
-    echo -e "\n${cyan}=== 已保存的 SS 出口配置 ===${none}\n"
-    
-    jq -r 'to_entries[] | "\(.key + 1)) \(.value.name) - \(.value.server):\(.value.port)"' "$OUTBOUND_PROFILES_FILE"
+    menu_header "已保存的 SS 出口配置"
+    menu_divider
+    show_profile_items "$OUTBOUND_PROFILES_FILE" 1
     
     return 0
 }
@@ -3186,15 +3259,16 @@ list_ss_profiles() {
 # --- 选择并应用已保存的配置 ---
 select_and_apply_profile() {
     local snapshot count choice index profile
-    echo -e "\n${cyan}=== 选择出口 ===${none}\n"
+    menu_header "选择出口"
+    menu_divider
     snapshot=$(mktemp) || return 1
     register_temp_file "$snapshot"
     write_profile_snapshot "$snapshot" || return 1
     count=$(jq 'length' "$snapshot") || return 1
-    echo "1) 直连"
-    jq -r 'to_entries[] | "\(.key + 2)) \(.value.name) - \(.value.server):\(.value.port)"' "$snapshot"
-    echo "0) 返回"
-    read -r -p "请选择出口 [0-$((count + 1))]: " choice || return 1
+    menu_item 1 "直连"
+    show_profile_items "$snapshot" 2
+    menu_back "返回"
+    read_prompt "请选择出口 [0-$((count + 1))]: " choice || return 1
     case "$choice" in ''|0) return 0 ;; esac
     if ! choice=$(normalize_decimal "$choice" 1 "$((count + 1))"); then
         error "无效的选择"
@@ -3224,7 +3298,7 @@ _delete_ss_profile() {
     
     echo
     local choice
-    read -r -p "请选择要删除的配置编号 [1-$count] (0 返回): " choice || return 1
+    read_prompt "请选择要删除的配置编号 [1-$count] (0 返回): " choice || return 1
     
     if [ "$choice" = "0" ]; then
         return 0
@@ -3248,7 +3322,7 @@ _delete_ss_profile() {
     
     # 二次确认
     local confirm
-    read -r -p "确认删除配置 '$name'? [Y/n]: " confirm || return 1
+    read_prompt "确认删除配置 '$name'? [Y/n]: " confirm confirm || return 1
     if [[ "$confirm" =~ ^[Nn]$ ]]; then
         info "已取消删除"
         return 0
@@ -3272,58 +3346,53 @@ _delete_ss_profile() {
 
 change_outbound() {
     while true; do
-        echo -e "\n${cyan}=== 出口管理 ===${none}\n"
+        menu_header "管理出口"
         show_current_outbound
-        show_ai_routing_status || print_outbound_status "当前 AI 分流：无法读取状态"
+        show_ai_routing_status || menu_status "当前 AI 分流：无法读取状态"
+        menu_divider
+        menu_item 1 "添加出口"
+        menu_item 2 "查看出口"
+        menu_item 3 "删除出口"
         echo
-        echo "1) 添加出口"
-        echo "2) 查看出口"
-        echo "3) 删除出口"
-        echo "4) 选择出口"
-        echo "5) AI 分流"
-        echo "0) 返回主菜单"
-        echo
+        menu_item 4 "选择出口"
+        menu_item 5 "AI 分流"
+        menu_back "返回主菜单"
 
-        read -r -p "请选择操作 [0-5]: " outbound_choice || return 1
+        read_prompt "请选择操作 [0-5]: " outbound_choice || return 1
 
         case "$outbound_choice" in
         1)
             # 添加新的 SS / SS2022 出口
-            info "添加 SS 出口"
-            echo
-
-            echo "1) 粘贴 SS URI（含 SS2022）"
-            echo "2) 手动填写"
-            read -r -p "请选择配置方式 [1-2]: " profile_input_mode || return 1
+            menu_header "添加 SS 出口"
+            menu_divider
+            menu_item 1 "粘贴 SS URI（含 SS2022）"
+            menu_item 2 "手动填写"
+            read_prompt "请选择配置方式 [1-2]: " profile_input_mode || return 1
 
             local ss_name ss_server ss_port ss_password ss_method
             if [ "$profile_input_mode" = "1" ]; then
-                read -r -p "请粘贴 SS URI: " ss_uri || return 1
+                read_prompt "请粘贴 SS URI: " ss_uri || return 1
                 parse_ss_uri "$ss_uri" || continue
                 ss_server="$URI_SERVER"
                 ss_port="$URI_PORT"
                 ss_password="$URI_PASSWORD"
                 ss_method="$URI_METHOD"
-                read -r -p "配置名称 (用于保存，默认: ss-${ss_port}): " ss_name || return 1
+                read_prompt "配置名称 (用于保存，默认: ss-${ss_port}): " ss_name || return 1
                 [ -z "$ss_name" ] && ss_name="ss-${ss_port}"
             elif [ "$profile_input_mode" = "2" ]; then
-                read -r -p "配置名称 (用于保存): " ss_name || return 1
+                read_prompt "配置名称 (用于保存): " ss_name || return 1
                 if [ -z "$ss_name" ]; then
                     error "配置名称不能为空"
                     continue
                 fi
-                read -r -p "服务器地址: " ss_server || return 1
+                read_prompt "服务器地址: " ss_server || return 1
                 if [ -z "$ss_server" ]; then
                     error "服务器地址不能为空"
                     continue
                 fi
 
-                echo "1) 2022-blake3-aes-128-gcm"
-                echo "2) 2022-blake3-aes-256-gcm"
-                echo "3) 2022-blake3-chacha20-poly1305"
-                echo "4) aes-128-gcm"
-                echo "5) aes-256-gcm"
-                read -r -p "请选择加密方式 [1-5，默认: 1]: " ss_method || return 1
+                show_ss_methods
+                read_prompt "请选择加密方式 [1-5，默认: 1]: " ss_method || return 1
                 case "${ss_method:-1}" in
                     1)
                         ss_method="2022-blake3-aes-128-gcm"
@@ -3346,13 +3415,12 @@ change_outbound() {
                         ;;
                 esac
 
-                read -r -p "端口: " ss_port || return 1
+                read_prompt "端口: " ss_port || return 1
                 if ! ss_port=$(normalize_decimal "$ss_port" 1 65535); then
                     error "无效的端口号"
                     continue
                 fi
-                IFS= read -r -s -p "密码: " ss_password || return 1
-                echo
+                read_prompt "密码: " ss_password secret || return 1
                 if [ -z "$ss_password" ]; then
                     error "密码不能为空"
                     continue
@@ -3392,17 +3460,136 @@ change_outbound() {
     done
 }
 
+# --- 本机直连出站策略。普通直连和 AI 直连共用 direct，不修改 SS 上游。 ---
+direct_strategy_label() {
+    case "$1" in
+        1) echo "仅 IPv4" ;;
+        2) echo "仅 IPv6" ;;
+        3) echo "双栈，优先 IPv4" ;;
+        4) echo "双栈，优先 IPv6" ;;
+        D) echo "自动选择（默认）" ;;
+        missing) echo "尚无直连出口" ;;
+        conflict) echo "direct 标签冲突" ;;
+        bound) echo "自定义源地址或代理链" ;;
+        custom) echo "自定义 Happy Eyeballs" ;;
+        other) echo "自定义域名解析策略" ;;
+        *) echo "无法读取配置" ;;
+    esac
+}
+
+# 直接读取生效配置，避免另存状态后与手动修改不一致。
+read_direct_strategy() {
+    jq -er '
+        [.outbounds[]? | select(.tag == "direct")] as $matches |
+        $matches[0] |
+        (.streamSettings.sockopt // {}) as $sock |
+        $sock.happyEyeballs as $he |
+        if ($matches | length) == 0 then "missing"
+        elif ($matches | length) != 1 or .protocol != "freedom" then "conflict"
+        elif (.sendThrough // "") != "" or ($sock.dialerProxy // "") != "" then "bound"
+        elif $he != null and
+            (($he | del(.prioritizeIPv6)) != {tryDelayMs:250, interleave:1, maxConcurrentTry:4}
+             or ($he.prioritizeIPv6 | type) != "boolean") then "custom"
+        else
+            # 旧版 freedom 字段可能优先于 sockopt，不能仅根据 sockopt 判断。
+            (if (.settings.targetStrategy // "") == "" then .settings.domainStrategy
+             else .settings.targetStrategy end) as $legacy |
+            ([.targetStrategy, $legacy, $sock.domainStrategy]
+                | map(select(. != null) | ascii_downcase | select(. != "" and . != "asis"))
+                | .[0] // "asis") as $strategy |
+            if $strategy == "asis" then "D"
+            elif $strategy == "forceipv4" then "1"
+            elif $strategy == "forceipv6" then "2"
+            elif $strategy == "forceip" and $he != null then
+                if $he.prioritizeIPv6 then "4" else "3" end
+            else "other" end
+        end' "$XRAY_CONFIG_PATH" 2>/dev/null
+}
+
+apply_direct_strategy() {
+    with_xrm_lock _apply_direct_strategy "$@"
+}
+
+_apply_direct_strategy() {
+    local mode="$1" current candidate strategy
+    case "$mode" in
+        1) strategy=ForceIPv4 ;;
+        2) strategy=ForceIPv6 ;;
+        3|4) strategy=ForceIP ;;
+        D) strategy=AsIs ;;
+        *) error "无效的出站策略"; return 1 ;;
+    esac
+    current=$(read_direct_strategy) || { error "无法读取直连配置"; return 1; }
+    case "$current" in
+        conflict|bound|custom)
+            error "检测到$(direct_strategy_label "$current")，已保留原配置，请手动设置"
+            return 1 ;;
+        missing) [ "$mode" != D ] || { info "尚无直连出口，无需恢复"; return 0; } ;;
+        "$mode") info "当前已是$(direct_strategy_label "$mode")，无需重启"; return 0 ;;
+    esac
+    candidate=$(mktemp) || return 1
+    register_temp_file "$candidate"
+    # 只在主动切换时清理旧策略字段。缺少 direct 时追加，保留现有首出站和全部路由。
+    jq --arg strategy "$strategy" --arg mode "$mode" '
+        if any(.outbounds[]?; .tag == "direct") then .
+        else .outbounds += [{tag:"direct",protocol:"freedom"}] end |
+        (.outbounds[] | select(.tag == "direct")) |= (
+            del(.targetStrategy, .settings.targetStrategy, .settings.domainStrategy,
+                .streamSettings.sockopt.domainStrategy, .streamSettings.sockopt.happyEyeballs) |
+            if $strategy == "AsIs" then
+                if .streamSettings.sockopt == {} then del(.streamSettings.sockopt) else . end |
+                if .streamSettings == {} then del(.streamSettings) else . end
+            else
+                .streamSettings.sockopt.domainStrategy = $strategy |
+                if $strategy == "ForceIP" then
+                    .streamSettings.sockopt.happyEyeballs = {
+                        tryDelayMs:250, prioritizeIPv6:($mode == "4"), interleave:1, maxConcurrentTry:4
+                    }
+                else . end
+            end
+        )' "$XRAY_CONFIG_PATH" > "$candidate" || { error "生成直连策略失败"; return 1; }
+    commit_xray_config "$candidate" || return 1
+    success "直连策略已更新为$(direct_strategy_label "$mode")"
+}
+
+manage_outbound_strategy() {
+    local choice current
+    while true; do
+        current=$(read_direct_strategy) || current=unknown
+        menu_header "出站策略"
+        menu_status "当前直连策略：$(direct_strategy_label "$current")"
+        menu_divider
+        menu_item 1 "$(direct_strategy_label 1)"
+        menu_item 2 "$(direct_strategy_label 2)"
+        echo
+        menu_item 3 "$(direct_strategy_label 3)"
+        menu_item 4 "$(direct_strategy_label 4)"
+        echo
+        menu_item D "恢复$(direct_strategy_label D)"
+        menu_back "返回主菜单"
+        printf '%s\n' "  适用于本机直连和 AI 直连的域名请求。" \
+            "  双栈优先级仅对 TCP 生效，SS 远端不受影响。" \
+            "  更改策略会重启 Xray，现有连接会短暂中断。"
+        read_prompt "请选择策略 [0-4/D]: " choice || return 1
+        case "$choice" in
+            ''|0) return 0 ;;
+            1|2|3|4|d|D) apply_direct_strategy "${choice^^}" ;;
+            *) error "无效的选择" ;;
+        esac
+    done
+}
+
 # --- 节点管理菜单 ---
 manage_nodes() {
     while true; do
-        echo -e "\n${cyan}=== 管理节点 ===${none}\n"
-        echo "1) 查看节点"
-        echo "2) 删除节点"
-        echo "0) 返回主菜单"
-        echo
+        menu_header "管理节点"
+        menu_divider
+        menu_item 1 "查看节点"
+        menu_item 2 "删除节点"
+        menu_back "返回主菜单"
 
         local node_management_choice
-        read -r -p "请选择操作 [0-2]: " node_management_choice || return 1
+        read_prompt "请选择操作 [0-2]: " node_management_choice || return 1
 
         case "$node_management_choice" in
         1)
@@ -3424,14 +3611,14 @@ manage_nodes() {
 # --- 新增节点菜单 ---
 add_node_menu() {
     while true; do
-        echo -e "\n${cyan}=== 新增节点 ===${none}\n"
-        echo "1) SS 节点（含 SS2022）"
-        echo "2) vless reality vision 节点"
-        echo "0) 返回主菜单"
-        echo
+        menu_header "新增节点"
+        menu_divider
+        menu_item 1 "SS 节点（含 SS2022）"
+        menu_item 2 "VLESS + REALITY + Vision 节点"
+        menu_back "返回主菜单"
 
         local node_choice
-        read -r -p "请选择节点类型 [0-2]: " node_choice || return 1
+        read_prompt "请选择节点类型 [0-2]: " node_choice || return 1
 
         case "$node_choice" in
         1)
@@ -3453,16 +3640,17 @@ add_node_menu() {
 # --- Xray 管理菜单 ---
 manage_xray() {
     while true; do
-        echo -e "\n${cyan}=== 管理 Xray ===${none}\n"
-        echo "1) 升级 Xray（最新正式版）"
-        echo "2) 重启 Xray"
-        echo "3) 查看状态"
-        echo "4) 更新 Geo 数据"
-        echo "5) 卸载 Xray"
-        echo "0) 返回主菜单"
+        menu_header "管理 Xray"
+        menu_divider
+        menu_item 1 "升级 Xray（最新正式版）"
+        menu_item 2 "重启 Xray"
+        menu_item 3 "查看状态"
+        menu_item 4 "更新 Geo 数据"
         echo
+        printf '  %b5) 卸载 Xray%b\n' "$red" "$none"
+        menu_back "返回主菜单"
         local management_choice
-        read -r -p "请选择操作 [0-5]: " management_choice || return 1
+        read_prompt "请选择操作 [0-5]: " management_choice || return 1
         case "$management_choice" in
             1) upgrade_xray ;;
             2) restart_xray ;;
@@ -3641,29 +3829,22 @@ _update_script() {
 
 # --- 主菜单 ---
 show_menu() {
-    echo -e "\n${cyan}=== Xray 快速安装脚本 ===${none}"
-    echo -e "${magenta}脚本版本: v${SCRIPT_VERSION}${none}"
-    
-    # 获取 Xray 版本并显示
-    if [ -f "$XRAY_BINARY_PATH" ]; then
-        local xray_version
-        xray_version=$("$XRAY_BINARY_PATH" version 2>/dev/null | head -n 1 | awk '{print $2}')
-        if [ -n "$xray_version" ]; then
-            echo -e "${magenta}Xray 版本: ${xray_version}${none}\n"
-        else
-            echo ""
-        fi
-    else
-        echo ""
+    local xray_version=""
+    if [ -x "$XRAY_BINARY_PATH" ]; then
+        xray_version=$("$XRAY_BINARY_PATH" version 2>/dev/null | awk 'NR == 1 {print $2}') || xray_version=""
     fi
-    
-    echo "1) 新增节点"
-    echo "2) 管理节点"
-    echo "3) 管理出口"
-    echo "4) 管理 Xray"
-    echo "5) 更新脚本"
-    echo "0) 退出脚本"
+    menu_header "Xray 管理面板"
+    printf '  %b脚本版本: v%s    Xray 版本: %s%b\n' "$magenta" "$SCRIPT_VERSION" "${xray_version:-未知}" "$none"
+    menu_divider
+    menu_item 1 "新增节点"
+    menu_item 2 "管理节点"
     echo
+    menu_item 3 "管理出口"
+    menu_item 4 "出站策略"
+    echo
+    menu_item 5 "管理 Xray"
+    menu_item 6 "更新脚本"
+    menu_back "退出脚本"
 }
 
 # --- 查看服务状态 ---
@@ -3733,7 +3914,7 @@ main() {
     # 主循环
     while true; do
         show_menu
-        read -r -p "请选择操作 [0-5]: " choice || break
+        read_prompt "请选择操作 [0-6]: " choice || break
         
         case $choice in
             1)
@@ -3746,9 +3927,12 @@ main() {
                 change_outbound
                 ;;
             4)
-                manage_xray
+                manage_outbound_strategy
                 ;;
             5)
+                manage_xray
+                ;;
+            6)
                 update_script
                 ;;
             0)
